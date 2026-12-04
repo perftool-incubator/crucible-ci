@@ -15,6 +15,17 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 
+class McpToolError(RuntimeError):
+    def __init__(self, method, error):
+        message = error.get("message", "")
+        super().__init__(f"{method} failed: {message}")
+        try:
+            detail = json.loads(message)
+        except (TypeError, json.JSONDecodeError):
+            detail = {}
+        self.code = detail.get("code") if isinstance(detail, dict) else None
+
+
 class McpLiveTest:
     def __init__(
         self,
@@ -87,7 +98,7 @@ class McpLiveTest:
     def rpc(self, method, params=None):
         payload = self.request(method, params, token=self.token)
         if "error" in payload:
-            raise RuntimeError(f"{method} failed: {payload['error']['message']}")
+            raise McpToolError(method, payload["error"])
         if "result" not in payload:
             raise RuntimeError(f"{method} returned neither a result nor an error")
         return payload["result"]
@@ -280,14 +291,23 @@ class McpLiveTest:
         if not isinstance(run_id, str) or not run_id:
             raise RuntimeError("completed MCP job has no CDM run ID")
         deadline = time.monotonic() + 60
+        last_error = None
         while True:
-            indexed = self.tool(
-                "list_indexed_results",
-                {"run": run_id, "limit": 1},
-            )
-            if run_id in indexed.get("run_ids", []):
-                return
+            try:
+                indexed = self.tool(
+                    "list_indexed_results",
+                    {"run": run_id, "limit": 1},
+                )
+                last_error = None
+                if run_id in indexed.get("run_ids", []):
+                    return
+            except McpToolError as error:
+                if error.code != "result_query_failed":
+                    raise
+                last_error = error
             if time.monotonic() >= deadline:
+                if last_error is not None:
+                    raise last_error
                 raise RuntimeError("completed MCP run was not returned by list_indexed_results")
             print(f"Waiting for indexed result {run_id} to become visible")
             time.sleep(5)
