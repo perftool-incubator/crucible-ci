@@ -302,7 +302,10 @@ class McpLiveTest:
                 if run_id in indexed.get("run_ids", []):
                     return
             except McpToolError as error:
-                if error.code != "result_query_failed":
+                if error.code not in {
+                    "result_query_failed",
+                    "result_services_unavailable",
+                }:
                     raise
                 last_error = error
             if time.monotonic() >= deadline:
