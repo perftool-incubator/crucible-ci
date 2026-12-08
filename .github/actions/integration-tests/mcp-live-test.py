@@ -15,6 +15,9 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 
+INDEXED_RESULT_TIMEOUT_SECONDS = 300
+
+
 class McpToolError(RuntimeError):
     def __init__(self, method, error):
         message = error.get("message", "")
@@ -290,7 +293,7 @@ class McpLiveTest:
         run_id = status.get("cdm_run_id")
         if not isinstance(run_id, str) or not run_id:
             raise RuntimeError("completed MCP job has no CDM run ID")
-        deadline = time.monotonic() + 60
+        deadline = time.monotonic() + INDEXED_RESULT_TIMEOUT_SECONDS
         last_error = None
         while True:
             try:

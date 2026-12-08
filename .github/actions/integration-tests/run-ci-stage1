@@ -410,9 +410,9 @@ function post_run_cmd {
             period_id=$(echo "${line}" | awk '{ print $1 }')
 
             query="crucible get metric --run ${run_id} --period ${period_id} --source mpstat --type Busy-CPU --breakout cstype,csid"
-            run_cmd "${query}"
+            run_metric_query_with_retry "${query}"
             query+=",num,type"
-            run_cmd "${query}"
+            run_metric_query_with_retry "${query}"
 
             case "${CI_RELEASE}" in
                 "2024.4"|"2025.1"|"2025.2"|"2025.3"|"2025.4"|"2026.1"|"2026.2"|"2026.3")
@@ -439,27 +439,27 @@ function post_run_cmd {
                     aggregation_max_value=""
                     aggregation_min_value=""
 
-                    run_and_capture_cmd "${aggregation_base_query}"
+                    run_metric_query_with_retry "${aggregation_base_query}" yes
                     if [ ${RC_STATUS} == 0 ]; then
                         aggregation_default_value=$(echo "${captured_output}" | sed -n '/^{/,$p' | jq '.values | to_entries[0].value[0].value' 2>/dev/null)
                     fi
 
-                    run_and_capture_cmd "${aggregation_base_query} --aggregation sum"
+                    run_metric_query_with_retry "${aggregation_base_query} --aggregation sum" yes
                     if [ ${RC_STATUS} == 0 ]; then
                         aggregation_sum_value=$(echo "${captured_output}" | sed -n '/^{/,$p' | jq '.values | to_entries[0].value[0].value' 2>/dev/null)
                     fi
 
-                    run_and_capture_cmd "${aggregation_base_query} --aggregation avg"
+                    run_metric_query_with_retry "${aggregation_base_query} --aggregation avg" yes
                     if [ ${RC_STATUS} == 0 ]; then
                         aggregation_avg_value=$(echo "${captured_output}" | sed -n '/^{/,$p' | jq '.values | to_entries[0].value[0].value' 2>/dev/null)
                     fi
 
-                    run_and_capture_cmd "${aggregation_base_query} --aggregation max"
+                    run_metric_query_with_retry "${aggregation_base_query} --aggregation max" yes
                     if [ ${RC_STATUS} == 0 ]; then
                         aggregation_max_value=$(echo "${captured_output}" | sed -n '/^{/,$p' | jq '.values | to_entries[0].value[0].value' 2>/dev/null)
                     fi
 
-                    run_and_capture_cmd "${aggregation_base_query} --aggregation min"
+                    run_metric_query_with_retry "${aggregation_base_query} --aggregation min" yes
                     if [ ${RC_STATUS} == 0 ]; then
                         aggregation_min_value=$(echo "${captured_output}" | sed -n '/^{/,$p' | jq '.values | to_entries[0].value[0].value' 2>/dev/null)
                     fi
@@ -487,9 +487,9 @@ function post_run_cmd {
             esac
 
             query="crucible get metric --run ${run_id} --period ${period_id} --source procstat --type interrupts-sec --breakout cstype,csid"
-            run_cmd "${query}"
+            run_metric_query_with_retry "${query}"
             query+=",irq,type,cpu"
-            run_cmd "${query}"
+            run_metric_query_with_retry "${query}"
 
             case "${CI_RELEASE}" in
                 "2025.2"|"2025.3"|"2025.4"|"2026.1")
@@ -497,15 +497,15 @@ function post_run_cmd {
                     ;;
                 *)
                     query="crucible get metric --run ${run_id} --period ${period_id} --source forkstat --type fork --breakout cstype,csid"
-                    run_cmd "${query}"
+                    run_metric_query_with_retry "${query}"
 
                     query="crucible get metric --run ${run_id} --period ${period_id} --source forkstat --type exec --breakout cstype,csid"
-                    run_cmd "${query}"
+                    run_metric_query_with_retry "${query}"
 
                     query="crucible get metric --run ${run_id} --period ${period_id} --source pidstat --type Busy-CPU --breakout cstype,csid"
-                    run_cmd "${query}"
+                    run_metric_query_with_retry "${query}"
                     query+=",cmd,pid,type"
-                    run_cmd "${query}"
+                    run_metric_query_with_retry "${query}"
                     ;;
             esac
 
@@ -566,6 +566,89 @@ function post_run_cmd {
         echo "No update required for rickshaw-settings value workshop.force-builds in ${RICKSHAW_SETTINGS_FILE}"
     fi
     stop_github_group
+}
+
+# A successful metric query is the readiness probe: OpenSearch can report its
+# container as running before it is ready to serve searches under CI parallelism.
+function run_metric_query_with_retry {
+    local query="${1}"
+    local capture="${2:-no}"
+    local max_attempts=12
+    local retry_delay=10
+    local attempt=1
+    local output_file rc header
+
+    if [ ${RC_STATUS} != 0 ]; then
+        if [ ${CI_VERBOSE} == 1 ]; then
+            echo "Skipping metric query after an earlier failure: ${query}"
+        fi
+        return 0
+    fi
+
+    if ! output_file=$(mktemp); then
+        echo "ERROR: Failed to create metric query output file"
+        RC_STATUS=1
+        return 1
+    fi
+
+    while [ ${attempt} -le ${max_attempts} ]; do
+        header="Running"
+        if [ "${capture}" == "yes" ]; then
+            header+=" and capturing"
+        fi
+        header+=": ${query}"
+
+        start_github_group "${header}"
+        echo "${header}"
+        echo
+        ${query} > ${output_file} 2>&1
+        rc=${?}
+
+        if [ "${capture}" == "yes" ]; then
+            captured_output=$(tr -d '\r' < ${output_file} | sed -e "/^\*\*\* NOTICE/d" -e "/^$/d")
+            echo "captured_output:"
+            echo ">>>>>"
+            echo "${captured_output}"
+            echo "<<<<<"
+        else
+            cat ${output_file}
+        fi
+
+        log_rc ${rc}
+        echo
+        echo
+
+        if [ ${rc} == 0 ]; then
+            stop_github_group
+            rm -f ${output_file}
+            return 0
+        fi
+
+        if ! grep -q "code=OPENSEARCH_TRANSPORT" ${output_file}; then
+            stop_github_group
+            rm -f ${output_file}
+            if [ ${RC_STATUS} == 0 ]; then
+                RC_STATUS=${rc}
+            fi
+            return ${rc}
+        fi
+
+        if [ ${attempt} -lt ${max_attempts} ]; then
+            echo "Transient OpenSearch transport failure; retrying in ${retry_delay}s (${attempt}/${max_attempts})"
+            stop_github_group
+            sleep ${retry_delay}
+        else
+            echo "ERROR: OpenSearch transport failure persisted after ${max_attempts} attempts"
+            stop_github_group
+            rm -f ${output_file}
+            if [ ${RC_STATUS} == 0 ]; then
+                RC_STATUS=${rc}
+            fi
+            return ${rc}
+        fi
+
+        attempt=$((attempt + 1))
+    done
 }
 
 function run_ci_run_file {
