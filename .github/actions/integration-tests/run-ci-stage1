@@ -654,6 +654,13 @@ function run_metric_query_with_retry {
 function run_ci_run_file {
     if [ "${CI_INTERFACE}" == "mcp" ]; then
         run_cmd "python3 ${SCRIPT_DIR}/mcp-live-test.py --url ${MCP_URL} --token-file ${MCP_TOKEN_FILE} --run-file ${CI_RUN_FILE} --input-root ${MCP_INPUT_ROOT}"
+        if [ "${RC_STATUS}" == 0 ]; then
+            # TEMPORARY DIAGNOSTIC: isolate whether MCP-server participation
+            # affects legacy post-run checks. Concurrent use is required in
+            # production and is tracked in upstream Crucible issue #766.
+            # Revert this before merge.
+            run_cmd "crucible stop mcp-server" "force"
+        fi
         post_run_cmd
     else
         # CI_LOG_LEVEL_ARG is deliberately unquoted -- when empty it word-splits
